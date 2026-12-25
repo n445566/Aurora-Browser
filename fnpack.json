@@ -495,6 +495,22 @@
               "size": 4133602
             }
           }
+        },
+        "1.1.1": {
+          "changelog": "极光浏览器 Aurora v1.1.1\n\n- Fix torrent download filename and .torrent extension (deba070)\n- chore: update fnpack.json for v1.1.0 [skip ci] (32fab44)",
+          "updated_at": "2026-12-25T08:09:24+00:00",
+          "packages": {
+            "arm": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.1/com.aurora.app-arm64.fpk",
+              "sha256": "6ffa0c1a03cadb70daa0a9ae5c74f20fe15e7a8d1068f2a0c6baf19ad8933c30",
+              "size": 4096336
+            },
+            "x86": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.1/com.aurora.app-x86_64.fpk",
+              "sha256": "120f28bdc33cacc65f1e5e9dff91c4edf056bce7b4c0a91badcd99de7c766284",
+              "size": 4135833
+            }
+          }
         }
       }
     }
