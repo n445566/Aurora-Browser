@@ -340,6 +340,7 @@ fn extension_from_mime(mime: &str) -> &'static str {
         "application/x-apple-diskimage" => ".dmg",
         "application/x-iso9660-image" => ".iso",
         "application/x-msdownload" => ".exe",
+        "application/x-bittorrent" => ".torrent",
         "application/json" => ".json",
         "text/plain" => ".txt",
         "text/csv" => ".csv",
@@ -410,6 +411,82 @@ pub fn sanitize_filename(raw_name: &str, mime_type: &str) -> String {
         }
     }
     clean
+}
+
+const TORRENT_HEADER_BYTES: usize = 256 * 1024;
+
+fn bencode_read_bytes<'a>(data: &'a [u8], pos: usize) -> Option<(&'a [u8], usize)> {
+    let rel_colon = data.get(pos..)?.iter().position(|&b| b == b':')?;
+    let len = std::str::from_utf8(data.get(pos..pos + rel_colon)?)
+        .ok()?
+        .parse::<usize>()
+        .ok()?;
+    let start = pos + rel_colon + 1;
+    let end = start.checked_add(len)?;
+    Some((data.get(start..end)?, end))
+}
+
+fn bencode_skip_value(data: &[u8], mut pos: usize) -> Option<usize> {
+    match *data.get(pos)? {
+        b'i' => {
+            let rel_end = data[pos..].iter().position(|&b| b == b'e')?;
+            Some(pos + rel_end + 1)
+        }
+        b'l' | b'd' => {
+            let is_dict = data[pos] == b'd';
+            pos += 1;
+            loop {
+                if *data.get(pos)? == b'e' {
+                    return Some(pos + 1);
+                }
+                if is_dict {
+                    pos = bencode_skip_value(data, pos)?;
+                }
+                pos = bencode_skip_value(data, pos)?;
+            }
+        }
+        b'0'..=b'9' => bencode_read_bytes(data, pos).map(|(_, end)| end),
+        _ => None,
+    }
+}
+
+/// 从已落盘的种子临时文件中提取 info.name，作为真实下载文件名。
+/// 解析失败时返回 None，调用方沿用原有基于响应头/URL 的文件名。
+pub fn extract_torrent_info_name(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; TORRENT_HEADER_BYTES];
+    let read_len = file.read(&mut buf).ok()?;
+    let data = &buf[..read_len];
+    if data.first() != Some(&b'd') {
+        return None;
+    }
+
+    let mut pos = 1usize;
+    while pos < data.len() && data[pos] != b'e' {
+        let (key, next) = bencode_read_bytes(data, pos)?;
+        pos = next;
+        if key == b"info" {
+            if *data.get(pos)? != b'd' {
+                return None;
+            }
+            let mut ipos = pos + 1;
+            while ipos < data.len() && data[ipos] != b'e' {
+                let (ikey, inext) = bencode_read_bytes(data, ipos)?;
+                ipos = inext;
+                if ikey == b"name" {
+                    let (raw, _) = bencode_read_bytes(data, ipos)?;
+                    let name = String::from_utf8_lossy(raw).into_owned();
+                    let clean = sanitize_filename(&name, "application/x-bittorrent");
+                    return if clean.is_empty() { None } else { Some(clean) };
+                }
+                ipos = bencode_skip_value(data, ipos)?;
+            }
+            return None;
+        }
+        pos = bencode_skip_value(data, pos)?;
+    }
+    None
 }
 
 pub fn encode_content_disposition_header(filename: &str) -> String {
@@ -675,6 +752,37 @@ impl DownloadManager {
         let fallback = format!("{stem}-{}{ext}", Utc::now().timestamp_millis());
         let p = dir_path.join(&fallback);
         Ok((fallback, p))
+    }
+
+    /// 下载写盘完成后、重命名前调用：对种子文件按内部 info.name 重新命名，
+    /// 保证落盘文件名既带 .torrent 后缀又是种子真实名称。
+    fn finalize_download_path(
+        &self,
+        id: &str,
+        part_path: &Path,
+        target_dir: &Path,
+        initial_name: String,
+        initial_path: PathBuf,
+        mime_type: &str,
+    ) -> (String, PathBuf) {
+        let clean_mime = mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if clean_mime == "application/x-bittorrent" {
+            if let Some(real_name) = extract_torrent_info_name(part_path) {
+                if sanitize_filename(&real_name, mime_type) != initial_name {
+                    // 释放当前任务自己的预留路径，避免真实名称被误判为冲突副本
+                    if let Some(ctrl) = self.controllers.lock().unwrap().get_mut(id) {
+                        ctrl.reserved_path.clear();
+                    }
+                    if let Ok((name, path)) = self.allocate_unique_path(target_dir, &real_name, mime_type) {
+                        if let Some(ctrl) = self.controllers.lock().unwrap().get_mut(id) {
+                            ctrl.reserved_path = path.to_string_lossy().into_owned();
+                        }
+                        return (name, path);
+                    }
+                }
+            }
+        }
+        (initial_name, initial_path)
     }
 
     pub fn get_snapshot(&self, download_mode: Option<&str>, download_target_id: Option<&str>) -> serde_json::Value {
@@ -1061,6 +1169,14 @@ impl DownloadManager {
                 return Err(format!("写入磁盘失败：{e}"));
             }
             drop(file);
+            let (final_name, final_path) = self.finalize_download_path(
+                id,
+                &part_path,
+                &target_path,
+                alloc_name,
+                final_path,
+                &mime_type,
+            );
             if let Err(e) = fs::rename(&part_path, &final_path) {
                 let _ = fs::remove_file(&part_path);
                 return Err(format!("保存文件失败：{e}"));
@@ -1068,6 +1184,7 @@ impl DownloadManager {
 
             let done_at = Utc::now().to_rfc3339();
             if let Some(pub_rec) = self.update_record(id, |r| {
+                r.filename = final_name;
                 r.saved_path = final_path.to_string_lossy().into_owned();
                 r.received_bytes = received;
                 if r.total_bytes == 0 {
@@ -1241,6 +1358,14 @@ impl DownloadManager {
             };
         }
 
+        let (final_name, final_path) = self.finalize_download_path(
+            &id,
+            &part_path,
+            &target_dir,
+            pub_rec.filename.clone(),
+            final_path,
+            &mime_type,
+        );
         if let Err(e) = fs::rename(&part_path, &final_path) {
             let _ = fs::remove_file(&part_path);
             let msg = format!("保存文件失败：{e}");
@@ -1259,6 +1384,7 @@ impl DownloadManager {
         let done_at = Utc::now().to_rfc3339();
         let pub_done = self
             .update_record(&id, |r| {
+                r.filename = final_name;
                 r.saved_path = final_path.to_string_lossy().into_owned();
                 r.received_bytes = received;
                 if r.total_bytes == 0 {
