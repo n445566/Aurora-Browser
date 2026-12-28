@@ -450,7 +450,39 @@ fn bencode_skip_value(data: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+/// 清洗种子 info.name 并强制以 .torrent 结尾。
+/// info.name 常含点号（如 Movie.2024.1080p），不能依赖 sanitize_filename 的「无扩展名才补后缀」判断。
+fn sanitize_torrent_filename(raw_name: &str) -> Option<String> {
+    const TORRENT_EXT: &str = ".torrent";
+    const MAX_NAME_LEN: usize = 160;
+    if raw_name.trim().is_empty() {
+        return None;
+    }
+    let mut clean = sanitize_filename(raw_name, "application/x-bittorrent");
+    if clean.is_empty() {
+        return None;
+    }
+    if !clean.to_ascii_lowercase().ends_with(TORRENT_EXT) {
+        if clean.chars().count() + TORRENT_EXT.len() > MAX_NAME_LEN {
+            let keep = MAX_NAME_LEN - TORRENT_EXT.len();
+            clean = clean
+                .chars()
+                .take(keep)
+                .collect::<String>()
+                .trim_end_matches('.')
+                .trim()
+                .to_string();
+            if clean.is_empty() {
+                clean = "download".to_string();
+            }
+        }
+        clean.push_str(TORRENT_EXT);
+    }
+    Some(clean)
+}
+
 /// 从已落盘的种子临时文件中提取 info.name，作为真实下载文件名。
+/// 通过 bencode 结构（info.pieces / announce）判定真实种子，不依赖响应头 MIME；
 /// 解析失败时返回 None，调用方沿用原有基于响应头/URL 的文件名。
 pub fn extract_torrent_info_name(path: &Path) -> Option<String> {
     use std::io::Read;
@@ -463,9 +495,15 @@ pub fn extract_torrent_info_name(path: &Path) -> Option<String> {
     }
 
     let mut pos = 1usize;
+    let mut info_name: Option<&[u8]> = None;
+    let mut has_tracker = false;
+    let mut has_pieces = false;
     while pos < data.len() && data[pos] != b'e' {
         let (key, next) = bencode_read_bytes(data, pos)?;
         pos = next;
+        if key == b"announce" || key == b"announce-list" {
+            has_tracker = true;
+        }
         if key == b"info" {
             if *data.get(pos)? != b'd' {
                 return None;
@@ -476,17 +514,20 @@ pub fn extract_torrent_info_name(path: &Path) -> Option<String> {
                 ipos = inext;
                 if ikey == b"name" {
                     let (raw, _) = bencode_read_bytes(data, ipos)?;
-                    let name = String::from_utf8_lossy(raw).into_owned();
-                    let clean = sanitize_filename(&name, "application/x-bittorrent");
-                    return if clean.is_empty() { None } else { Some(clean) };
+                    info_name = Some(raw);
+                } else if ikey == b"pieces" || ikey == b"piece length" {
+                    has_pieces = true;
                 }
                 ipos = bencode_skip_value(data, ipos)?;
             }
-            return None;
         }
         pos = bencode_skip_value(data, pos)?;
     }
-    None
+    if !has_tracker && !has_pieces {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(info_name?);
+    sanitize_torrent_filename(&raw)
 }
 
 pub fn encode_content_disposition_header(filename: &str) -> String {
@@ -756,6 +797,7 @@ impl DownloadManager {
 
     /// 下载写盘完成后、重命名前调用：对种子文件按内部 info.name 重新命名，
     /// 保证落盘文件名既带 .torrent 后缀又是种子真实名称。
+    /// 不依赖站点返回的 Content-Type（种子常被标为 application/octet-stream）。
     fn finalize_download_path(
         &self,
         id: &str,
@@ -763,22 +805,23 @@ impl DownloadManager {
         target_dir: &Path,
         initial_name: String,
         initial_path: PathBuf,
-        mime_type: &str,
+        _mime_type: &str,
     ) -> (String, PathBuf) {
-        let clean_mime = mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        if clean_mime == "application/x-bittorrent" {
-            if let Some(real_name) = extract_torrent_info_name(part_path) {
-                if sanitize_filename(&real_name, mime_type) != initial_name {
-                    // 释放当前任务自己的预留路径，避免真实名称被误判为冲突副本
+        if let Some(real_name) = extract_torrent_info_name(part_path) {
+            if real_name != initial_name {
+                // 释放当前任务自己的预留路径，避免真实名称被误判为冲突副本
+                if let Some(ctrl) = self.controllers.lock().unwrap().get_mut(id) {
+                    ctrl.reserved_path.clear();
+                }
+                if let Ok((name, path)) = self.allocate_unique_path(
+                    target_dir,
+                    &real_name,
+                    "application/x-bittorrent",
+                ) {
                     if let Some(ctrl) = self.controllers.lock().unwrap().get_mut(id) {
-                        ctrl.reserved_path.clear();
+                        ctrl.reserved_path = path.to_string_lossy().into_owned();
                     }
-                    if let Ok((name, path)) = self.allocate_unique_path(target_dir, &real_name, mime_type) {
-                        if let Some(ctrl) = self.controllers.lock().unwrap().get_mut(id) {
-                            ctrl.reserved_path = path.to_string_lossy().into_owned();
-                        }
-                        return (name, path);
-                    }
+                    return (name, path);
                 }
             }
         }
