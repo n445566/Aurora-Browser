@@ -511,6 +511,22 @@
               "size": 4135833
             }
           }
+        },
+        "1.1.2": {
+          "changelog": "极光浏览器 Aurora v1.1.2\n\n- Fix torrent filename extension regardless of Content-Type (8e3bfdb)\n- chore: update fnpack.json for v1.1.1 [skip ci] (9b290ad)",
+          "updated_at": "2026-12-28T07:22:23+00:00",
+          "packages": {
+            "arm": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.2/com.aurora.app-arm64.fpk",
+              "sha256": "50702620cdc30ce42ba2d5f3b85f91127121878e31cd3c558a5774e9ad838707",
+              "size": 4096978
+            },
+            "x86": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.2/com.aurora.app-x86_64.fpk",
+              "sha256": "35df81382105213d83780f1bba20541e814158e3f981d3117bc2b12576511bf5",
+              "size": 4135490
+            }
+          }
         }
       }
     }
