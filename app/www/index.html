@@ -5110,6 +5110,28 @@ function withToken(raw) {
   }
 }
 
+// Scramjet WASM 崩溃自愈：注销受损 Service Worker、跳过本次标签恢复并重载页面。
+// 只跳过一次恢复，下次启动仍正常恢复上次标签页。
+const auroraSwRecovery = { timeouts: [], reloaded: false };
+async function triggerAuroraSwRecovery(reason) {
+  if (auroraSwRecovery.reloaded) return;
+  auroraSwRecovery.reloaded = true;
+  try { sessionStorage.setItem('aurora_skip_restore_once', '1'); } catch {}
+  try {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    for (const reg of regs) await reg.unregister();
+  } catch {}
+  console.warn('[fn-browser] 检测到 Scramjet 内核异常（' + reason + '），已自动重建 Service Worker');
+  setTimeout(() => location.reload(), 400);
+}
+function maybeRecoverBrokenSw() {
+  if (auroraSwRecovery.reloaded) return;
+  const now = Date.now();
+  auroraSwRecovery.timeouts = auroraSwRecovery.timeouts.filter((t) => now - t < 30000);
+  auroraSwRecovery.timeouts.push(now);
+  if (auroraSwRecovery.timeouts.length >= 2) triggerAuroraSwRecovery('连续页面加载超时');
+}
+
 function withTimeout(promise, ms, message, onTimeout) {
   let timer;
   const timeout = new Promise((resolve, reject) => {
@@ -6057,7 +6079,10 @@ function watchTabFrame(tab, pane, frame) {
   const onError = () => finish('页面加载失败，请点击刷新重试');
   frame.addEventListener('load', onLoad);
   frame.addEventListener('error', onError);
-  tab.loadTimer = setTimeout(() => finish('页面加载超时，可点击刷新重试'), 15000);
+  tab.loadTimer = setTimeout(() => {
+    finish('页面加载超时，可点击刷新重试');
+    maybeRecoverBrokenSw();
+  }, 15000);
   tab.frameCleanup = () => {
     frame.removeEventListener('load', onLoad);
     frame.removeEventListener('error', onError);
@@ -8547,6 +8572,9 @@ if ('serviceWorker' in navigator) {
         showNotice(`正在下载到飞牛 NAS：${data.filename || '附件文件'}`);
         openDownloadsFlyout();
       }
+      if (data && data.type === 'aurora-sw-wasm-crash') {
+        triggerAuroraSwRecovery('WASM 转码器崩溃：' + String(data.message || '').slice(0, 80));
+      }
     });
   } catch {}
 }
@@ -9125,6 +9153,11 @@ function persistTabSession() {
 
 function restoreSavedTabSession() {
   try {
+    // WASM 崩溃自愈重载时只跳过一次恢复，避免再次触发同一缺陷；下次启动仍恢复标签页。
+    if (sessionStorage.getItem('aurora_skip_restore_once') === '1') {
+      sessionStorage.removeItem('aurora_skip_restore_once');
+      return false;
+    }
     if (typeof localStorage === 'undefined') return false;
     if (localStorage.getItem(RESTORE_SESSION_FLAG_KEY) === '0') return false;
     const raw = localStorage.getItem(SESSION_STORAGE_KEY);
@@ -11666,7 +11699,10 @@ async function loadStartupStatus() {
   updateEngineBadge();
   updateHttpsSection();
   if (typeof updateScramjetPromptBanner === 'function') updateScramjetPromptBanner();
-  if (window.isSecureContext && state.engineMode === 'scramjet' && state.settings.preferredKernel !== 'lite') bootScramjet();
+  // 等待 Scramjet 内核就绪后再放行恢复标签页的导航，避免抢跑触发 WASM 转码异常。
+  if (window.isSecureContext && state.engineMode === 'scramjet' && state.settings.preferredKernel !== 'lite') {
+    await bootScramjet();
+  }
 }
 
 async function loadStartupSettings() {
