@@ -5111,17 +5111,39 @@ function withToken(raw) {
 }
 
 // Scramjet WASM 崩溃自愈：注销受损 Service Worker、跳过本次标签恢复并重载页面。
+// 同时捕获页面/iframe 上下文抛出的 WASM RuntimeError；连续崩溃时自动降级轻量内核。
 // 只跳过一次恢复，下次启动仍正常恢复上次标签页。
-const auroraSwRecovery = { timeouts: [], reloaded: false };
+const auroraSwRecovery = { timeouts: [], crashes: [], reloaded: false, hooked: false };
+function isAuroraWasmCrash(text) {
+  return /memory access out of bounds|unreachable|wasm trap|Aborted\(|RuntimeError:/i.test(String(text || ''));
+}
+async function downgradeAuroraKernelToLite(reason) {
+  try {
+    await fetchJson('/api/settings', {
+      method: 'PUT',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ preferredKernel: 'lite' })
+    });
+    if (state && state.settings) state.settings.preferredKernel = 'lite';
+    console.warn('[fn-browser] Scramjet 连续崩溃，已自动切换到轻量内核：' + reason);
+  } catch {}
+}
 async function triggerAuroraSwRecovery(reason) {
   if (auroraSwRecovery.reloaded) return;
   auroraSwRecovery.reloaded = true;
+  const now = Date.now();
+  auroraSwRecovery.crashes = auroraSwRecovery.crashes.filter((t) => now - t < 120000);
+  auroraSwRecovery.crashes.push(now);
   try { sessionStorage.setItem('aurora_skip_restore_once', '1'); } catch {}
   try {
     const regs = await navigator.serviceWorker.getRegistrations();
     for (const reg of regs) await reg.unregister();
   } catch {}
-  console.warn('[fn-browser] 检测到 Scramjet 内核异常（' + reason + '），已自动重建 Service Worker');
+  if (auroraSwRecovery.crashes.length >= 2) {
+    await downgradeAuroraKernelToLite(reason);
+  } else {
+    console.warn('[fn-browser] 检测到 Scramjet 内核异常（' + reason + '），已自动重建 Service Worker');
+  }
   setTimeout(() => location.reload(), 400);
 }
 function maybeRecoverBrokenSw() {
@@ -5131,6 +5153,21 @@ function maybeRecoverBrokenSw() {
   auroraSwRecovery.timeouts.push(now);
   if (auroraSwRecovery.timeouts.length >= 2) triggerAuroraSwRecovery('连续页面加载超时');
 }
+function installAuroraWasmCrashHooks() {
+  if (auroraSwRecovery.hooked) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  auroraSwRecovery.hooked = true;
+  window.addEventListener('error', (ev) => {
+    const msg = ev && (ev.message || (ev.error && ev.error.message));
+    if (isAuroraWasmCrash(msg)) triggerAuroraSwRecovery('页面侧 WASM 崩溃：' + String(msg).slice(0, 80));
+  }, true);
+  window.addEventListener('unhandledrejection', (ev) => {
+    const r = ev && ev.reason;
+    const msg = r && (r.message || String(r));
+    if (isAuroraWasmCrash(msg)) triggerAuroraSwRecovery('WASM Promise 异常：' + String(msg).slice(0, 80));
+  });
+}
+installAuroraWasmCrashHooks();
 
 function withTimeout(promise, ms, message, onTimeout) {
   let timer;
@@ -5208,6 +5245,80 @@ const USER_AGENT_PRESETS = {
 
 const SESSION_STORAGE_KEY = 'aurora_session_tabs_v1';
 const RESTORE_SESSION_FLAG_KEY = 'aurora_restore_session_v1';
+// 单实例会话所有权：同一浏览器配置下同时打开多个极光标签时，
+// 仅由第一个（owner）恢复并写回会话，避免标签逐次叠加与多个 Scramjet 帧并发崩溃。
+const SESSION_OWNER_KEY = 'aurora_session_owner_v1';
+const SESSION_LOCK_CHANNEL = 'aurora-session-owner';
+let auroraSessionChannel = null;
+function auroraInstanceId() {
+  try {
+    let id = sessionStorage.getItem('aurora_instance_id');
+    if (!id) {
+      id = (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : String(Date.now()) + '-' + String(Math.random()).slice(2);
+      sessionStorage.setItem('aurora_instance_id', id);
+    }
+    return id;
+  } catch {
+    return String(Date.now()) + '-' + String(Math.random()).slice(2);
+  }
+}
+function isAuroraSessionOwner() {
+  try {
+    if (typeof localStorage === 'undefined') return true;
+    const raw = localStorage.getItem(SESSION_OWNER_KEY);
+    if (!raw) return true;
+    const owner = JSON.parse(raw);
+    return !owner || !owner.id || owner.id === auroraInstanceId();
+  } catch { return true; }
+}
+function installAuroraOwnerResponder() {
+  try {
+    if (auroraSessionChannel || typeof BroadcastChannel !== 'function') return;
+    const ch = new BroadcastChannel(SESSION_LOCK_CHANNEL);
+    auroraSessionChannel = ch;
+    ch.onmessage = (ev) => {
+      if (!ev.data || ev.data.type !== 'who-is-owner') return;
+      try {
+        const owner = JSON.parse(localStorage.getItem(SESSION_OWNER_KEY) || '{}');
+        if (owner.id === auroraInstanceId()) ch.postMessage({ type: 'owner-alive', id: owner.id });
+      } catch {}
+    };
+  } catch {}
+}
+function claimAuroraSessionOwner() {
+  const id = auroraInstanceId();
+  try {
+    if (typeof localStorage === 'undefined') return Promise.resolve(true);
+    const raw = localStorage.getItem(SESSION_OWNER_KEY);
+    const owner = raw ? JSON.parse(raw) : null;
+    if (owner && owner.id && owner.id !== id && Date.now() - (owner.ts || 0) < 10 * 60 * 1000) {
+      installAuroraOwnerResponder();
+      return new Promise((resolve) => {
+        let alive = false;
+        let ch = null;
+        try {
+          ch = new BroadcastChannel(SESSION_LOCK_CHANNEL);
+          ch.onmessage = (ev) => {
+            if (ev.data && ev.data.type === 'owner-alive' && ev.data.id === owner.id) alive = true;
+          };
+          ch.postMessage({ type: 'who-is-owner', from: id });
+        } catch {}
+        setTimeout(() => {
+          if (ch) { try { ch.close(); } catch {} }
+          if (alive) resolve(false);
+          else {
+            try { localStorage.setItem(SESSION_OWNER_KEY, JSON.stringify({ id, ts: Date.now() })); } catch {}
+            resolve(true);
+          }
+        }, 250);
+      });
+    }
+    localStorage.setItem(SESSION_OWNER_KEY, JSON.stringify({ id, ts: Date.now() }));
+  } catch {}
+  return Promise.resolve(true);
+}
 
 const state = {
   tabs: [],
@@ -9140,6 +9251,7 @@ async function handleAddCustomSearchEngine() {
 
 function persistTabSession() {
   if (!state.startup.authenticated || state.settings.restoreSession === false) return;
+  if (!isAuroraSessionOwner()) return;
   try {
     if (typeof localStorage === 'undefined') return;
     const tabs = state.tabs
@@ -11749,6 +11861,7 @@ function init() {
     applyTheme(state.settings.theme || 'system');
     if (!await ensureAuthenticated()) return;
     state.startup.authenticated = true;
+    if (typeof installAuroraOwnerResponder === 'function') installAuroraOwnerResponder();
     setStartupIssue('auth', '');
     setStartupIssue('startup', '');
     const loadPart = async (key, label, load) => {
@@ -11767,7 +11880,8 @@ function init() {
       loadPart('settings', '设置', loadStartupSettings)
     ]).finally(() => { state.startup.navigationReady = null; });
     if (!state.tabs.length) {
-      const restored = typeof restoreSavedTabSession === 'function' && restoreSavedTabSession();
+      const isOwner = typeof claimAuroraSessionOwner === 'function' ? await claimAuroraSessionOwner() : true;
+      const restored = isOwner && typeof restoreSavedTabSession === 'function' && restoreSavedTabSession();
       if (!restored) createTab('fn://newtab');
     }
     await Promise.all([
