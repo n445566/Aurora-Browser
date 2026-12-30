@@ -6081,7 +6081,7 @@ function watchTabFrame(tab, pane, frame) {
   frame.addEventListener('error', onError);
   tab.loadTimer = setTimeout(() => {
     finish('页面加载超时，可点击刷新重试');
-    maybeRecoverBrokenSw();
+    if (typeof maybeRecoverBrokenSw === 'function') maybeRecoverBrokenSw();
   }, 15000);
   tab.frameCleanup = () => {
     frame.removeEventListener('load', onLoad);
