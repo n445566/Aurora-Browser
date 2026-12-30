@@ -527,6 +527,22 @@
               "size": 4135490
             }
           }
+        },
+        "1.1.3": {
+          "changelog": "极光浏览器 Aurora v1.1.3\n\n- Guard recovery helper for frontend regression sandbox (4a0c722)\n- Auto-recover Scramjet WASM crash while keeping tab session restore (393f7d6)\n- chore: update fnpack.json for v1.1.2 [skip ci] (ebacee5)",
+          "updated_at": "2026-12-30T07:44:50+00:00",
+          "packages": {
+            "arm": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.3/com.aurora.app-arm64.fpk",
+              "sha256": "d4db9a18a2e716489bf63db4aaaa978eeea733e810b4f2681d0ab4e3d2444a2e",
+              "size": 4098468
+            },
+            "x86": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.3/com.aurora.app-x86_64.fpk",
+              "sha256": "760e1fe93e21971da424c1999e5aa26ac505340a72ffeace69dd4191d0f101c8",
+              "size": 4137486
+            }
+          }
         }
       }
     }
