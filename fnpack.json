@@ -559,6 +559,22 @@
               "size": 4139139
             }
           }
+        },
+        "1.1.5": {
+          "changelog": "极光浏览器 Aurora v1.1.5\n\n- Replace Epoxy WASM transport with server streaming channel to fix main-thread deadlock (6f2f32c)\n- chore: update fnpack.json for v1.1.4 [skip ci] (b843dbc)",
+          "updated_at": "2026-12-31T04:59:09+00:00",
+          "packages": {
+            "arm": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.5/com.aurora.app-arm64.fpk",
+              "sha256": "8d8f03ecb802254b4f402e229b559808586d3fe3a40c07402f705442b04a1332",
+              "size": 4099702
+            },
+            "x86": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.5/com.aurora.app-x86_64.fpk",
+              "sha256": "7a303882e75cd159ca9b4b2ea6e072bb7d0cad5f1af0eae6d56fb27727d16973",
+              "size": 4140107
+            }
+          }
         }
       }
     }
