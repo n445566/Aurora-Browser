@@ -575,6 +575,22 @@
               "size": 4140107
             }
           }
+        },
+        "1.1.6": {
+          "changelog": "极光浏览器 Aurora v1.1.6\n\n- Drop WASM self-heal patches; keep only Epoxy-free server streaming transport (5ab8cb4)\n- chore: update fnpack.json for v1.1.5 [skip ci] (ccbde15)",
+          "updated_at": "2026-12-31T05:08:44+00:00",
+          "packages": {
+            "arm": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.6/com.aurora.app-arm64.fpk",
+              "sha256": "d51376371de2d57af5e11d68ae59f93ff0f860adec8229ac89b145ca3b7acac3",
+              "size": 4096944
+            },
+            "x86": {
+              "download_url": "https://github.com/n445566/Aurora-Browser/releases/download/v1.1.6/com.aurora.app-x86_64.fpk",
+              "sha256": "ddbf20a2c7c2946b7c75419fc9448f97a61bda7e36619d559b20ea3f72792ed8",
+              "size": 4137655
+            }
+          }
         }
       }
     }
