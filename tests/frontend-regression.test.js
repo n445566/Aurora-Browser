@@ -1157,14 +1157,14 @@ test('Scramjet has bounded activation and controller waits and a failed boot is 
 test('total boot deadline invalidates late work before another attempt publishes its controller', async () => {
   const h = harness();
   const lateModule = deferred();
-  installKernel(h);
-  h.context.loadEpoxyModule = () => lateModule.promise;
+  installKernel(h, { wait: () => lateModule.promise });
   const first = h.context.bootScramjet();
   await flush();
   h.fire(12000);
   assert.equal(await first, false);
   assert.equal(h.state.sj.bootPromise, null);
-  h.context.loadEpoxyModule = async () => ({ default: class EpoxyTransport {} });
+  lateModule.resolve();
+  installKernel(h);
   assert.equal(await h.context.bootScramjet(), true);
   const controller = h.state.sj.controller;
   lateModule.resolve({ default: class OldTransport {} });
@@ -1956,22 +1956,23 @@ test('bootScramjet checks for SW updates and installs the selector compatibility
   assert.match(source, /createSelectorAttrCompatPlugin\(\)/);
 });
 
-test('Epoxy and the remembered fallback share bounded POST bodies and preserve the buffered bytes', async () => {
+test('server streaming transport shares bounded POST bodies and preserves the buffered bytes', async () => {
   const h = harness();
   installKernel(h);
   const calls = [];
   let transport;
   h.context.console.info = () => {};
   h.context.Blob = Blob;
-  h.context.loadEpoxyModule = async () => ({ default: class EpoxyTransport {
-    constructor() { transport = this; }
-    request(url, method, body, headers) {
-      calls.push({ body, headers });
-      throw new Error('HTTP2 PROTOCOL_ERROR');
-    }
-  } });
+  h.context.$scramjetController = { Controller: class {
+    constructor(opts) { transport = opts.transport; }
+    wait() { return Promise.resolve(); }
+    destroy() {}
+  } };
   vm.runInContext(source.slice(source.indexOf('const SERVER_TRANSPORT_NULL_STATUSES'), source.indexOf('function normalizeTransportHeaders')), h.context);
-  h.context.serverTransportFetch = (url, method, body) => body;
+  h.context.serverTransportFetch = (url, method, body, headers) => {
+    calls.push({ body, headers });
+    return body;
+  };
   assert.equal(await h.context.bootScramjet(), true);
   assert.ok(h.scripts.some(script => script.src === '/proxy-request-body.js'));
   vm.runInContext(proxyBodySource, h.context);
@@ -1998,7 +1999,7 @@ test('Epoxy and the remembered fallback share bounded POST bodies and preserve t
   const atLimit = tooLarge.subarray(1);
   assert.equal(await upload(atLimit), atLimit);
   await assert.rejects(upload(tooLarge.buffer), { code: 'REQUEST_BODY_TOO_LARGE' });
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
 });
 
 test('rewriteScramjetSelector rewrites URL attribute selectors to match scramjet-attr-* without breaking quotes or non-URL selectors', () => {

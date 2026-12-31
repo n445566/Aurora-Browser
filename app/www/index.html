@@ -5946,9 +5946,22 @@ async function bootScramjet() {
     await wait(loadScriptTag('/controller/controller.api.js'), 'Controller 脚本');
     await wait(loadScriptTag('/utils/scramjet-utils.js'), '内核工具脚本');
 
-    const { default: EpoxyTransport } = await wait(loadEpoxyModule(), 'Epoxy 模块');
-    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const transport = new EpoxyTransport({ wisp: withToken(`${scheme}//${location.host}/wisp/`) });
+    // Epoxy WASM 在 DOM 事件回调中同步自旋排空异步队列，恢复会话时会在
+    // $func2651 / $closure16_externref_shim 等路径死锁主线程（不抛异常，页面侧自愈无法触发）。
+    // 改用服务端流式通道 /api/transport-fetch 作为纯 JS 传输层，完全不实例化 Epoxy WASM。
+    const transport = {
+      ready: true,
+      init: async () => {},
+      meta: async () => ({}),
+      request: (remote, method, body, headers, signal) => serverTransportFetch(
+        remote instanceof URL ? remote : new URL(String(remote)),
+        String(method || 'GET').toUpperCase(),
+        body,
+        headers,
+        signal
+      ),
+      connect: () => { throw new Error('WebSocket 代理暂不可用：已绕开 Epoxy WASM 传输层'); }
+    };
     // 兜底：
     // 1. 若任意路径（如 Worker 远程传输）向 Epoxy 传入 ReadableStream 请求体，
     //    先缓冲为 ArrayBuffer，确保发出标准 Content-Length 而非 chunked，兼容 OpenWrt LuCI 等 CGI 后台。
