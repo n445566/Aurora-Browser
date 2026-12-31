@@ -5110,65 +5110,6 @@ function withToken(raw) {
   }
 }
 
-// Scramjet WASM 崩溃自愈：注销受损 Service Worker、跳过本次标签恢复并重载页面。
-// 同时捕获页面/iframe 上下文抛出的 WASM RuntimeError；连续崩溃时自动降级轻量内核。
-// 只跳过一次恢复，下次启动仍正常恢复上次标签页。
-const auroraSwRecovery = { timeouts: [], crashes: [], reloaded: false, hooked: false };
-function isAuroraWasmCrash(text) {
-  return /memory access out of bounds|unreachable|wasm trap|Aborted\(|RuntimeError:/i.test(String(text || ''));
-}
-async function downgradeAuroraKernelToLite(reason) {
-  try {
-    await fetchJson('/api/settings', {
-      method: 'PUT',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ preferredKernel: 'lite' })
-    });
-    if (state && state.settings) state.settings.preferredKernel = 'lite';
-    console.warn('[fn-browser] Scramjet 连续崩溃，已自动切换到轻量内核：' + reason);
-  } catch {}
-}
-async function triggerAuroraSwRecovery(reason) {
-  if (auroraSwRecovery.reloaded) return;
-  auroraSwRecovery.reloaded = true;
-  const now = Date.now();
-  auroraSwRecovery.crashes = auroraSwRecovery.crashes.filter((t) => now - t < 120000);
-  auroraSwRecovery.crashes.push(now);
-  try { sessionStorage.setItem('aurora_skip_restore_once', '1'); } catch {}
-  try {
-    const regs = await navigator.serviceWorker.getRegistrations();
-    for (const reg of regs) await reg.unregister();
-  } catch {}
-  if (auroraSwRecovery.crashes.length >= 2) {
-    await downgradeAuroraKernelToLite(reason);
-  } else {
-    console.warn('[fn-browser] 检测到 Scramjet 内核异常（' + reason + '），已自动重建 Service Worker');
-  }
-  setTimeout(() => location.reload(), 400);
-}
-function maybeRecoverBrokenSw() {
-  if (auroraSwRecovery.reloaded) return;
-  const now = Date.now();
-  auroraSwRecovery.timeouts = auroraSwRecovery.timeouts.filter((t) => now - t < 30000);
-  auroraSwRecovery.timeouts.push(now);
-  if (auroraSwRecovery.timeouts.length >= 2) triggerAuroraSwRecovery('连续页面加载超时');
-}
-function installAuroraWasmCrashHooks() {
-  if (auroraSwRecovery.hooked) return;
-  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
-  auroraSwRecovery.hooked = true;
-  window.addEventListener('error', (ev) => {
-    const msg = ev && (ev.message || (ev.error && ev.error.message));
-    if (isAuroraWasmCrash(msg)) triggerAuroraSwRecovery('页面侧 WASM 崩溃：' + String(msg).slice(0, 80));
-  }, true);
-  window.addEventListener('unhandledrejection', (ev) => {
-    const r = ev && ev.reason;
-    const msg = r && (r.message || String(r));
-    if (isAuroraWasmCrash(msg)) triggerAuroraSwRecovery('WASM Promise 异常：' + String(msg).slice(0, 80));
-  });
-}
-installAuroraWasmCrashHooks();
-
 function withTimeout(promise, ms, message, onTimeout) {
   let timer;
   const timeout = new Promise((resolve, reject) => {
@@ -5245,80 +5186,6 @@ const USER_AGENT_PRESETS = {
 
 const SESSION_STORAGE_KEY = 'aurora_session_tabs_v1';
 const RESTORE_SESSION_FLAG_KEY = 'aurora_restore_session_v1';
-// 单实例会话所有权：同一浏览器配置下同时打开多个极光标签时，
-// 仅由第一个（owner）恢复并写回会话，避免标签逐次叠加与多个 Scramjet 帧并发崩溃。
-const SESSION_OWNER_KEY = 'aurora_session_owner_v1';
-const SESSION_LOCK_CHANNEL = 'aurora-session-owner';
-let auroraSessionChannel = null;
-function auroraInstanceId() {
-  try {
-    let id = sessionStorage.getItem('aurora_instance_id');
-    if (!id) {
-      id = (typeof crypto !== 'undefined' && crypto.randomUUID)
-        ? crypto.randomUUID()
-        : String(Date.now()) + '-' + String(Math.random()).slice(2);
-      sessionStorage.setItem('aurora_instance_id', id);
-    }
-    return id;
-  } catch {
-    return String(Date.now()) + '-' + String(Math.random()).slice(2);
-  }
-}
-function isAuroraSessionOwner() {
-  try {
-    if (typeof localStorage === 'undefined') return true;
-    const raw = localStorage.getItem(SESSION_OWNER_KEY);
-    if (!raw) return true;
-    const owner = JSON.parse(raw);
-    return !owner || !owner.id || owner.id === auroraInstanceId();
-  } catch { return true; }
-}
-function installAuroraOwnerResponder() {
-  try {
-    if (auroraSessionChannel || typeof BroadcastChannel !== 'function') return;
-    const ch = new BroadcastChannel(SESSION_LOCK_CHANNEL);
-    auroraSessionChannel = ch;
-    ch.onmessage = (ev) => {
-      if (!ev.data || ev.data.type !== 'who-is-owner') return;
-      try {
-        const owner = JSON.parse(localStorage.getItem(SESSION_OWNER_KEY) || '{}');
-        if (owner.id === auroraInstanceId()) ch.postMessage({ type: 'owner-alive', id: owner.id });
-      } catch {}
-    };
-  } catch {}
-}
-function claimAuroraSessionOwner() {
-  const id = auroraInstanceId();
-  try {
-    if (typeof localStorage === 'undefined') return Promise.resolve(true);
-    const raw = localStorage.getItem(SESSION_OWNER_KEY);
-    const owner = raw ? JSON.parse(raw) : null;
-    if (owner && owner.id && owner.id !== id && Date.now() - (owner.ts || 0) < 10 * 60 * 1000) {
-      installAuroraOwnerResponder();
-      return new Promise((resolve) => {
-        let alive = false;
-        let ch = null;
-        try {
-          ch = new BroadcastChannel(SESSION_LOCK_CHANNEL);
-          ch.onmessage = (ev) => {
-            if (ev.data && ev.data.type === 'owner-alive' && ev.data.id === owner.id) alive = true;
-          };
-          ch.postMessage({ type: 'who-is-owner', from: id });
-        } catch {}
-        setTimeout(() => {
-          if (ch) { try { ch.close(); } catch {} }
-          if (alive) resolve(false);
-          else {
-            try { localStorage.setItem(SESSION_OWNER_KEY, JSON.stringify({ id, ts: Date.now() })); } catch {}
-            resolve(true);
-          }
-        }, 250);
-      });
-    }
-    localStorage.setItem(SESSION_OWNER_KEY, JSON.stringify({ id, ts: Date.now() }));
-  } catch {}
-  return Promise.resolve(true);
-}
 
 const state = {
   tabs: [],
@@ -5947,7 +5814,7 @@ async function bootScramjet() {
     await wait(loadScriptTag('/utils/scramjet-utils.js'), '内核工具脚本');
 
     // Epoxy WASM 在 DOM 事件回调中同步自旋排空异步队列，恢复会话时会在
-    // $func2651 / $closure16_externref_shim 等路径死锁主线程（不抛异常，页面侧自愈无法触发）。
+    // $func2651 / $closure16_externref_shim 等路径死锁主线程（不抛异常，无法在页面侧捕获）。
     // 改用服务端流式通道 /api/transport-fetch 作为纯 JS 传输层，完全不实例化 Epoxy WASM。
     const transport = {
       ready: true,
@@ -6203,10 +6070,7 @@ function watchTabFrame(tab, pane, frame) {
   const onError = () => finish('页面加载失败，请点击刷新重试');
   frame.addEventListener('load', onLoad);
   frame.addEventListener('error', onError);
-  tab.loadTimer = setTimeout(() => {
-    finish('页面加载超时，可点击刷新重试');
-    if (typeof maybeRecoverBrokenSw === 'function') maybeRecoverBrokenSw();
-  }, 15000);
+  tab.loadTimer = setTimeout(() => finish('页面加载超时，可点击刷新重试'), 15000);
   tab.frameCleanup = () => {
     frame.removeEventListener('load', onLoad);
     frame.removeEventListener('error', onError);
@@ -8696,9 +8560,6 @@ if ('serviceWorker' in navigator) {
         showNotice(`正在下载到飞牛 NAS：${data.filename || '附件文件'}`);
         openDownloadsFlyout();
       }
-      if (data && data.type === 'aurora-sw-wasm-crash') {
-        triggerAuroraSwRecovery('WASM 转码器崩溃：' + String(data.message || '').slice(0, 80));
-      }
     });
   } catch {}
 }
@@ -9264,7 +9125,6 @@ async function handleAddCustomSearchEngine() {
 
 function persistTabSession() {
   if (!state.startup.authenticated || state.settings.restoreSession === false) return;
-  if (!isAuroraSessionOwner()) return;
   try {
     if (typeof localStorage === 'undefined') return;
     const tabs = state.tabs
@@ -9278,11 +9138,6 @@ function persistTabSession() {
 
 function restoreSavedTabSession() {
   try {
-    // WASM 崩溃自愈重载时只跳过一次恢复，避免再次触发同一缺陷；下次启动仍恢复标签页。
-    if (sessionStorage.getItem('aurora_skip_restore_once') === '1') {
-      sessionStorage.removeItem('aurora_skip_restore_once');
-      return false;
-    }
     if (typeof localStorage === 'undefined') return false;
     if (localStorage.getItem(RESTORE_SESSION_FLAG_KEY) === '0') return false;
     const raw = localStorage.getItem(SESSION_STORAGE_KEY);
@@ -11824,10 +11679,7 @@ async function loadStartupStatus() {
   updateEngineBadge();
   updateHttpsSection();
   if (typeof updateScramjetPromptBanner === 'function') updateScramjetPromptBanner();
-  // 等待 Scramjet 内核就绪后再放行恢复标签页的导航，避免抢跑触发 WASM 转码异常。
-  if (window.isSecureContext && state.engineMode === 'scramjet' && state.settings.preferredKernel !== 'lite') {
-    await bootScramjet();
-  }
+  if (window.isSecureContext && state.engineMode === 'scramjet' && state.settings.preferredKernel !== 'lite') bootScramjet();
 }
 
 async function loadStartupSettings() {
@@ -11874,7 +11726,6 @@ function init() {
     applyTheme(state.settings.theme || 'system');
     if (!await ensureAuthenticated()) return;
     state.startup.authenticated = true;
-    if (typeof installAuroraOwnerResponder === 'function') installAuroraOwnerResponder();
     setStartupIssue('auth', '');
     setStartupIssue('startup', '');
     const loadPart = async (key, label, load) => {
@@ -11893,8 +11744,7 @@ function init() {
       loadPart('settings', '设置', loadStartupSettings)
     ]).finally(() => { state.startup.navigationReady = null; });
     if (!state.tabs.length) {
-      const isOwner = typeof claimAuroraSessionOwner === 'function' ? await claimAuroraSessionOwner() : true;
-      const restored = isOwner && typeof restoreSavedTabSession === 'function' && restoreSavedTabSession();
+      const restored = typeof restoreSavedTabSession === 'function' && restoreSavedTabSession();
       if (!restored) createTab('fn://newtab');
     }
     await Promise.all([

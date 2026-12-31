@@ -2,31 +2,6 @@
 // controller.sw.js 提供 $scramjetController.shouldRoute / route：
 // 命中 Scramjet 标签页前缀的请求会被转发给页面侧 Controller 处理，
 // 其余请求（外壳、API、轻量代理）一律放行给网络。
-
-// Scramjet WASM 转码器在解析个别复杂页面时可能抛出不可恢复的 RuntimeError
-// （memory access out of bounds / unreachable），此后本 SW 内的 WASM 实例已损坏，
-// 所有代理请求都会挂起。捕获后通知外壳页自动注销并重建 SW，无需用户清 Cookie。
-let auroraWasmCrashReported = false;
-async function reportAuroraWasmCrash(err) {
-    if (auroraWasmCrashReported) return;
-    const msg = String(err && (err.message || err) || err || '');
-    if (!/RuntimeError|out of bounds|unreachable|abort\(/i.test(msg)) return;
-    auroraWasmCrashReported = true;
-    try {
-        const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-        for (const client of all) {
-            client.postMessage({ type: 'aurora-sw-wasm-crash', message: msg.slice(0, 160) });
-        }
-    } catch {}
-    try { await self.registration.unregister(); } catch {}
-}
-self.addEventListener('error', (event) => {
-    reportAuroraWasmCrash(event.error || event.message);
-});
-self.addEventListener('unhandledrejection', (event) => {
-    reportAuroraWasmCrash(event.reason);
-});
-
 importScripts('/controller/controller.sw.js', '/proxy-request-body.js');
 
 const SCRAMJET_PREFIX = '/~/sj/';
